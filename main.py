@@ -9,10 +9,15 @@ active readings via the largest multiplicative gap in the lower values,
 guarded by time interleaving; isolated extreme readings count as glitch
 timestamps but not as levels. Rules A/B (count / span) give
 insufficient_data. A binned level profile detects spike_recovery (a
-single elevated block that returns near baseline). Otherwise a
-"constant then linear" changepoint fit on winsorised log values finds
+single elevated block that returns near baseline; a second elevated
+run only counts if it spans days, and the late level may sit up to
+50% above baseline, so a modest post-gap regime does not veto a genuine spike).
+Otherwise a "constant then linear" changepoint fit on winsorised log values finds
 the departure; its size decides change vs no_change and its post-onset
-shape decides sustained_rise vs step_stable. A short elevated tail
+shape decides sustained_rise vs step_stable. A confirmed change's onset is then
+refined against the anchored early baseline (first sustained crossing of a low
+threshold above the early baseline, averaged with the fitted onset when they
+agree, trusted alone when they disagree). A short elevated tail
 with no confirmed change is rule C -> insufficient_data.
 """
 
@@ -57,54 +62,80 @@ def _prefix(tx, w):
     return S, Q, T, TT, TL
 
 
-def fit_step_fixed(tx, w, a, kmin=6, kpost=7, pre_span=10.0, post_span=14.0):
-    """Two-constant split with the pre level fixed to a."""
-    m = len(tx)
-    S, Q, _T, _TT, _TL = _prefix(tx, w)
-    t0 = tx[0]
-    tE = tx[-1]
-    best = None
-    for k in range(kmin, m - kpost + 1):
-        if tx[k - 1] - t0 < pre_span:
-            continue
-        if tE - tx[k] < post_span:
-            continue
-        e = (Q[k] - 2.0 * a * S[k] + k * a * a
-             + (Q[m] - Q[k]) - (S[m] - S[k]) ** 2 / (m - k))
-        if best is None or e < best[1]:
-            best = (k, e)
-    return best
+def _refine_onset(tx, lx, rm, fitted, base):
+    """Pull a fitted onset toward the first sustained departure from the
+    anchored early baseline.
 
-
-def fit_line_fixed(tx, w, a, kmin=6, kpost=7, pre_span=10.0, post_span=14.0):
-    """Continuous 'constant then linear' split with the pre level fixed
-    to a (the early baseline). Anchoring a stops the fit absorbing the
-    start of a rise into the pre mean, which biased k late."""
-    m = len(tx)
-    S, Q, T, TT, TL = _prefix(tx, w)
-    t0 = tx[0]
-    tE = tx[-1]
-    best = None
-    for k in range(kmin, m - kpost + 1):
-        if tx[k - 1] - t0 < pre_span:
+    A global changepoint fit lands late on a gradual (e.g. convex) rise
+    and early on a slowing one: the fitted line can only match the
+    post-onset shape by shifting the split. The rolling median's first
+    sustained crossing of a low threshold (5% of the total rise,
+    floored at 2.5x the pre-onset noise so ordinary pre-onset runs do
+    not trip it) marks the departure from the other side. The floor,
+    not the fraction, is what makes a departure detectable: the
+    fraction only matters for very large rises on very clean series.
+    The noise is measured two ways and the larger is taken: the MAD of
+    the early window the baseline comes from (which captures slow
+    level wander such as recurring operating levels), and the MAD of
+    first differences over short time gaps (trend-free, and stable
+    where a 20-reading window's MAD wobbles low). Taking the larger
+    guards the threshold against an underestimate, which is what lets
+    a pre-onset noise run fake a departure; measuring it over the
+    fitted pre segment instead would let a late fit's absorbed rise
+    inflate it and push the threshold out of reach. When the two
+    agree within 6 days they are averaged (for an abrupt step both
+    agree and the average cancels the median window's early bias);
+    when they disagree the fit is misspecified and the crossing is
+    trusted alone. Guards: the median window must not straddle a long
+    sampling gap, and the departure must stay above the threshold for
+    the following readings, so a recurring level briefly poking above
+    it does not count. The search is confined to +/-21 days of the
+    fitted onset; if no crossing is found the fitted onset stands."""
+    mm = len(tx)
+    n20 = max(6, mm // 5)
+    late = med(lx[-n20:])
+    d = late - base
+    if d <= 0.0:
+        return fitted
+    pre = lx[:n20]
+    pm = med(pre)
+    mad = med([abs(y - pm) for y in pre]) or 1e-9
+    diffs = []
+    for i in range(mm - 1):
+        if 0.0 < tx[i + 1] - tx[i] <= 2.0:
+            diffs.append(lx[i + 1] - lx[i])
+    if len(diffs) >= 5:
+        md = med(diffs)
+        mad_d = med([abs(v - md) for v in diffs]) / math.sqrt(2.0)
+        if mad_d > mad:
+            mad = mad_d
+    thr = base + max(0.05 * d, 2.5 * mad)
+    win = 21.0
+    cross = None
+    for j in range(2, mm - 2):
+        if tx[j] < fitted - win or tx[j] > fitted + win:
             continue
-        if tE - tx[k] < post_span:
+        if tx[j + 2] - tx[j - 2] > 7.0:
             continue
-        n2 = m - k
-        tk = tx[k]
-        pre_e = Q[k] - 2.0 * a * S[k] + k * a * a
-        su = (T[m] - T[k]) - n2 * tk
-        suu = (TT[m] - TT[k]) - 2.0 * tk * (T[m] - T[k]) + n2 * tk * tk
-        sul = (TL[m] - TL[k]) - tk * (S[m] - S[k]) - a * su
-        sq = (Q[m] - Q[k]) - 2.0 * a * (S[m] - S[k]) + n2 * a * a
-        if suu > 1e-12:
-            post_e = sq - sul * sul / suu
-        else:
-            post_e = sq
-        e = pre_e + (post_e if post_e > 0.0 else 0.0)
-        if best is None or e < best[1]:
-            best = (k, e)
-    return best
+        if rm[j] > thr and rm[j + 1] > thr and rm[j + 2] > thr:
+            tail = rm[j:min(j + 7, mm)]
+            if len(tail) >= 3 and med(tail) > thr:
+                # Back-date to the first exceedance: the rolling
+                # median at j already reflects readings j-2..j+2, so
+                # the departure began before the first confirmed j.
+                # The guards above confirm it is real; the walk back
+                # only rewinds while the median stays above thr.
+                while (j > 2 and rm[j - 1] > thr
+                       and tx[j - 1] >= fitted - win
+                       and tx[j + 1] - tx[j - 3] <= 7.0):
+                    j -= 1
+                cross = 0.5 * (tx[j - 1] + tx[j])
+                break
+    if cross is None:
+        return fitted
+    if abs(fitted - cross) <= 6.0:
+        return 0.5 * (fitted + cross)
+    return cross
 
 
 def fit_step(tx, w, kmin=6, kpost=7, pre_span=10.0, post_span=14.0):
@@ -270,7 +301,7 @@ def classify(t, v):
     hi_i = mm - mm // 10
     pk = max(range(lo_i, hi_i), key=lambda j: rm[j])
     peak = rm[pk]
-    if peak - base > LOG(1.45) and late - base < LOG(1.35):
+    if peak - base > LOG(1.45) and late - base < LOG(1.5):
         thr_e = base + LOG(1.4)
         # contiguous elevated run containing the peak
         a = pk
@@ -279,7 +310,10 @@ def classify(t, v):
         c = pk
         while c < mm - 1 and rm[c + 1] > thr_e:
             c += 1
-        # no second long elevated run elsewhere (recurring levels)
+        # no second long elevated run elsewhere (recurring levels);
+        # a second run only counts if it spans days as well as
+        # readings, so a burst of near-simultaneous readings at the
+        # end (e.g. a dense re-log after a long gap) is not one.
         other = False
         j = 0
         while j < mm:
@@ -287,13 +321,13 @@ def classify(t, v):
                 k2 = j
                 while k2 < mm and rm[k2] > thr_e:
                     k2 += 1
-                if k2 - j >= 3:
+                if k2 - j >= 3 and tx[k2 - 1] - tx[j] >= 2.0:
                     other = True
                 j = k2
             else:
                 j += 1
         rec = med(lx[c + 1:]) if c + 1 < mm else base
-        if (not other and c - a + 1 >= 7 and tx[c] - tx[a] >= 3.0
+        if (not other and c - a + 1 >= 4 and tx[c] - tx[a] >= 2.0
                 and mm - c - 1 >= 4 and tx[-1] - tx[a] >= 14.0
                 and peak - rec > LOG(1.5) and rec - base < LOG(1.35)):
             thr = base + LOG(1.3)
@@ -329,6 +363,7 @@ def classify(t, v):
                 change = True
         if change:
             onset = 0.5 * (tx[k - 1] + tx[k])
+            onset = _refine_onset(tx, lx, rm, onset, base)
             t0p, tEp = tx[k], tx[-1]
             tmid = 0.5 * (t0p + tEp)
             h1 = med([xv[j] for j in range(k, mm) if tx[j] <= tmid])
